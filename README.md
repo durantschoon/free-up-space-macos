@@ -101,6 +101,48 @@ The script will:
    - Let you select a removable drive
    - Move the applications to a timestamped backup folder
 
+### Restore named apps from Time Machine
+
+The script accepts one or more app names through `--restore-app`, or a text
+file through `--restore-app-file`. Names may include spaces and an optional
+`.app` suffix; paths are rejected. Each app is restored from the newest listed
+backup containing it. The backup drive must be mounted, and your terminal may
+need Full Disk Access.
+
+Restoration runs `tmutil restore` into a private staging directory inside
+`/Applications`. An existing app is replaced only after that command succeeds
+and produces an app directory. Replacements require confirmation unless you
+explicitly supply `--yes`. If installation fails, the script attempts to put
+the original back. If rollback fails, it preserves the original in the staging
+directory and prints its location. Symlink destinations are rejected.
+
+Allow enough free disk space for the restored app alongside the existing copy.
+This does not verify that the restored app will launch, and the replacement is
+not crash-atomic across power loss. A failed staging cleanup prints its location
+so the leftover copy can be reviewed.
+
+For optional task shortcuts, install `just` and `jq`, and ensure Python 3 with
+the packages in `requirements.txt` is available to sudo. Running `just` lists
+the tasks. The restore tasks preserve confirmation prompts:
+
+- `just restore-app "Google Chrome"` restores one app.
+- Copy `apps-to-restore.example.txt` to `apps-to-restore.txt`, uncomment the apps
+  you need, and run `just restore-from-file` to restore the list. Your personal
+  checklist is ignored by Git.
+
+### Action logs
+
+The script appends action records to `free-up-space-macos.log.jsonl` beside the
+script, including timestamps, session IDs, user names, paths, and outcomes.
+Logging is best-effort and does not prevent operations if writing fails.
+Logs, rotated logs, and the local `logs/` directory are ignored by Git.
+
+Use `just log`, `just log-fail`, or `just log-stats` to inspect recent activity,
+failures, or action counts. `just log-rotate` keeps the old log in a timestamped
+backup file. The restore staging and rollback paths have automated tests with
+mocked Time Machine commands; actual Time Machine restoration still needs
+validation on a mounted backup.
+
 ### Restore Mode
 
 #### Restore Specific Backup Folder

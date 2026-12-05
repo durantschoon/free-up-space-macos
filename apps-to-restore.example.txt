@@ -1,0 +1,9 @@
+# Copy this file to apps-to-restore.txt and uncomment the apps you need.
+# One app name per line, without a path. The .app suffix is optional.
+# Blank lines and lines starting with # are ignored.
+# Your apps-to-restore.txt file is local and ignored by Git.
+
+# Docker
+# Google Chrome
+# FreeCAD
+# iMovie

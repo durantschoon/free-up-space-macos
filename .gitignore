@@ -237,3 +237,9 @@ $RECYCLE.BIN/
 # Project specific
 # Backup folders created by the script
 AppBackup_*/
+logs/
+
+# Action logs, rotated logs, and personal restore checklist
+*.log.jsonl
+*.log.jsonl.*.bak
+/apps-to-restore.txt

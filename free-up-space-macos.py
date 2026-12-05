@@ -6,13 +6,15 @@ to free up space on your Mac's main drive.
 
 import argparse
 import difflib
+import json
 import os
 import shutil
 import stat
 import sys
+import tempfile
 from pathlib import Path
-from typing import List, Tuple, Optional
-from datetime import datetime
+from typing import Any, List, Tuple, Optional
+from datetime import datetime, timezone
 
 try:
     from rich.console import Console
@@ -33,6 +35,56 @@ except ImportError:
     sys.exit(1)
 
 console = Console()
+
+
+class ActionLogger:
+    """Append-only JSONL log of every meaningful action this script performs.
+
+    One JSON object is written per line to ``free-up-space-macos.log.jsonl``
+    next to this script. Logging is best-effort: any I/O or serialization
+    failure is silently swallowed so a flaky disk or permission issue can
+    never interrupt the main workflow.
+
+    Record shape::
+
+        {
+          "ts":      "2026-05-15T20:30:11+00:00",   # ISO 8601 UTC
+          "session": "20260515T203011Z",            # stable id per run
+          "user":    "durant",                       # honors SUDO_USER
+          "action":  "restore_app_from_tm",          # snake_case verb
+          "result":  "success" | "failure" | "started" | "skipped" | "completed",
+          "details": { ... action-specific keys ... }  # optional
+        }
+    """
+
+    LOG_FILENAME = "free-up-space-macos.log.jsonl"
+
+    def __init__(self, path: Optional[Path] = None):
+        self.path = path or (Path(__file__).resolve().parent / self.LOG_FILENAME)
+        self._session_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        # Identify the human user even when invoked under sudo
+        self._user = (
+            os.environ.get("SUDO_USER") or os.environ.get("USER") or "unknown"
+        )
+
+    def log(self, action: str, result: str = "completed", **details: Any) -> None:
+        try:
+            record: dict = {
+                "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "session": self._session_id,
+                "user": self._user,
+                "action": action,
+                "result": result,
+            }
+            if details:
+                record["details"] = details
+            with open(self.path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, default=str) + "\n")
+        except Exception:
+            pass  # logging must never break the main flow
+
+
+action_log = ActionLogger()
 
 
 def check_root_privileges():
@@ -82,7 +134,8 @@ class AppInfo:
 class TimeManagementStrategy:
     """Handles Time Machine-based application management."""
 
-    def __init__(self):
+    def __init__(self, applications_dir: Optional[Path] = None):
+        self.applications_dir = applications_dir or Path("/Applications")
         self.tm_volume = None
         self.last_backup_time = None
 
@@ -264,11 +317,26 @@ class TimeManagementStrategy:
                     progress.update(task, completed=100)
                     console.print(f"[green]✓[/green] Deleted {app.name}")
                     success_count += 1
+                    action_log.log(
+                        "delete_verified_app",
+                        result="success",
+                        app=app.name,
+                        path=str(app.path),
+                        size_gb=round(app.size_gb, 3),
+                    )
 
                 except Exception as e:
                     console.print(f"[red]✗[/red] Failed to delete {app.name}: {e}")
                     failed_apps.append(app.name)
                     progress.update(task, completed=100)
+                    action_log.log(
+                        "delete_verified_app",
+                        result="failure",
+                        app=app.name,
+                        path=str(app.path),
+                        size_gb=round(app.size_gb, 3),
+                        error=str(e),
+                    )
 
         console.print()
 
@@ -303,6 +371,264 @@ class TimeManagementStrategy:
         console.print(
             "[bold cyan]═══════════════════════════════════════════════════════[/bold cyan]\n"
         )
+
+    def restore_latest_app_from_tm(
+        self, app_name: str, assume_yes: bool = False
+    ) -> bool:
+        """Restore /Applications/<app_name> from the newest TM backup containing it.
+
+        Restore into a private staging directory before replacing an existing
+        app. Keep the original until installation succeeds, and roll back if
+        installation fails. Returns True on success.
+        """
+        import subprocess
+
+        app_name = app_name.strip()
+        if (
+            app_name in {"", ".", "..", ".app"}
+            or any(c in app_name for c in ("/", "\\"))
+            or any(ord(c) < 32 or ord(c) == 127 for c in app_name)
+        ):
+            console.print("[red]✗ Provide an app name, not a path[/red]")
+            action_log.log(
+                "restore_app_from_tm", result="failure",
+                app=app_name, reason="invalid_app_name",
+            )
+            return False
+        if not app_name.endswith(".app"):
+            app_name = f"{app_name}.app"
+
+        console.print(
+            f"\n[bold]Restoring [cyan]{app_name}[/cyan] from Time Machine...[/bold]"
+        )
+
+        try:
+            result = subprocess.run(
+                ["tmutil", "listbackups"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except Exception as e:
+            console.print(f"[red]✗ Failed to list backups: {e}[/red]")
+            action_log.log(
+                "restore_app_from_tm", result="failure", app=app_name,
+                reason="tmutil_listbackups_exception", error=str(e),
+            )
+            return False
+
+        if result.returncode != 0 or not result.stdout.strip():
+            console.print(
+                "[red]✗ No Time Machine backups available "
+                "(`tmutil listbackups` returned nothing).[/red]"
+            )
+            if result.stderr.strip():
+                console.print(f"[red]{result.stderr.strip()}[/red]")
+            console.print(
+                "[dim]Tip: ensure the TM drive is mounted and that the "
+                "terminal has Full Disk Access "
+                "(System Settings → Privacy & Security → Full Disk Access).[/dim]"
+            )
+            action_log.log(
+                "restore_app_from_tm",
+                result="failure",
+                app=app_name,
+                reason="tmutil_listbackups_empty",
+                stderr=result.stderr.strip() or None,
+            )
+            return False
+
+        backups = [b for b in result.stdout.splitlines() if b.strip()]
+        if not backups:
+            console.print("[red]✗ No backups found[/red]")
+            action_log.log(
+                "restore_app_from_tm",
+                result="failure",
+                app=app_name,
+                reason="no_backups",
+            )
+            return False
+
+        candidate_subs = (
+            "Macintosh HD - Data/Applications",
+            "Macintosh HD/Applications",
+            "Data/Applications",
+            "Applications",
+        )
+
+        source: Optional[Path] = None
+        for backup in reversed(backups):  # newest first
+            backup_path = Path(backup)
+            for sub in candidate_subs:
+                candidate = backup_path / sub / app_name
+                try:
+                    if candidate.is_dir() and not candidate.is_symlink():
+                        source = candidate
+                        break
+                except (OSError, PermissionError):
+                    continue
+            if source:
+                break
+
+        if not source:
+            console.print(
+                f"[red]✗ No Time Machine backup contained {app_name}[/red]"
+            )
+            console.print(
+                f"[dim]Searched {len(backups)} backups under: "
+                f"{', '.join(candidate_subs)}[/dim]"
+            )
+            action_log.log(
+                "restore_app_from_tm",
+                result="failure",
+                app=app_name,
+                reason="not_in_any_backup",
+                backups_searched=len(backups),
+            )
+            return False
+
+        console.print(f"[green]✓ Found:[/green] {source}")
+
+        dest = self.applications_dir / app_name
+        if dest.is_symlink() or (dest.exists() and not dest.is_dir()):
+            console.print(f"[red]✗ Refusing to replace a symlink or file: {dest}[/red]")
+            action_log.log(
+                "restore_app_from_tm", result="failure", app=app_name,
+                reason="unsafe_destination", dest=str(dest),
+            )
+            return False
+
+        original_stat = dest.stat() if dest.exists() else None
+        original_identity = (
+            (original_stat.st_dev, original_stat.st_ino) if original_stat else None
+        )
+        if original_identity is not None and not assume_yes:
+            if not Confirm.ask(
+                f"[yellow]{app_name} already exists at {dest}. "
+                "Replace it after restoring a fresh copy?[/yellow]",
+                default=False,
+            ):
+                console.print("[yellow]Skipped[/yellow]")
+                action_log.log(
+                    "restore_app_from_tm", result="skipped", app=app_name,
+                    reason="dest_exists_user_declined", dest=str(dest),
+                )
+                return False
+
+        staging: Optional[Path] = None
+        previous: Optional[Path] = None
+        installed = False
+        try:
+            # Stage on the same filesystem so installation uses renames.
+            staging = Path(tempfile.mkdtemp(
+                prefix=".free-up-space-restore-", dir=self.applications_dir,
+            ))
+            restored = staging / app_name
+            previous = staging / "original" / app_name
+            previous.parent.mkdir()
+            console.print(f"[dim]Restoring {source} into {staging}...[/dim]")
+            restore = subprocess.run(
+                ["tmutil", "restore", str(source), str(restored)],
+                capture_output=True,
+                text=True,
+            )
+            if restore.returncode != 0:
+                raise RuntimeError(
+                    f"tmutil restore exited {restore.returncode}: "
+                    f"{restore.stderr.strip()}"
+                )
+            if restored.is_symlink() or not restored.is_dir():
+                raise RuntimeError("tmutil did not create an app directory")
+
+            # Recheck after the potentially long restore operation.
+            if dest.is_symlink() or (dest.exists() and not dest.is_dir()):
+                raise RuntimeError(f"Destination became a symlink or file: {dest}")
+            current_stat = dest.stat() if dest.exists() else None
+            current_identity = (
+                (current_stat.st_dev, current_stat.st_ino) if current_stat else None
+            )
+            if current_identity != original_identity:
+                raise RuntimeError("Destination changed during restore; leaving it untouched")
+            try:
+                if dest.exists():
+                    dest.rename(previous)
+                restored.rename(dest)
+                installed = True
+            except BaseException:
+                # Also roll back on Ctrl-C; never delete the only original copy.
+                if previous.exists() and not os.path.lexists(dest):
+                    previous.rename(dest)
+                raise
+        except Exception as e:
+            console.print(f"[red]✗ Restore failed: {e}[/red]")
+            action_log.log(
+                "restore_app_from_tm", result="failure", app=app_name,
+                reason="restore_or_install_failed", error=str(e),
+                source=str(source), dest=str(dest),
+            )
+            return False
+        finally:
+            if staging is not None:
+                if previous is not None and previous.exists() and not installed:
+                    console.print(
+                        f"[yellow]Original app preserved at {previous}; "
+                        "automatic rollback could not finish.[/yellow]"
+                    )
+                    action_log.log(
+                        "restore_app_from_tm", result="failure", app=app_name,
+                        reason="original_preserved_for_recovery", path=str(previous),
+                    )
+                else:
+                    try:
+                        shutil.rmtree(staging)
+                    except OSError as e:
+                        console.print(
+                            f"[yellow]Could not remove staging folder {staging}: {e}[/yellow]"
+                        )
+                        action_log.log(
+                            "restore_cleanup", result="failure", app=app_name,
+                            path=str(staging), error=str(e),
+                        )
+
+        console.print(f"[bold green]✓ Restored[/bold green] {dest}")
+        action_log.log(
+            "restore_app_from_tm",
+            result="success",
+            app=app_name,
+            source=str(source),
+            dest=str(dest),
+        )
+        return True
+
+    def restore_apps_from_tm(
+        self, app_names: List[str], assume_yes: bool = False
+    ) -> Tuple[int, List[str]]:
+        """Restore many apps from Time Machine.
+
+        Blank entries and ``#``-prefixed comments are skipped. Returns
+        ``(success_count, failed_names)``.
+        """
+        success = 0
+        failed: List[str] = []
+        for raw in app_names:
+            name = raw.strip()
+            if not name or name.startswith("#"):
+                continue
+            if self.restore_latest_app_from_tm(name, assume_yes=assume_yes):
+                success += 1
+            else:
+                failed.append(name)
+
+        console.print(
+            f"\n[bold]Time Machine restore summary:[/bold] "
+            f"[green]{success} succeeded[/green], "
+            f"[red]{len(failed)} failed[/red]"
+        )
+        if failed:
+            console.print("[red]Failed:[/red]")
+            for f in failed:
+                console.print(f"  - {f}")
+        return success, failed
 
 
 class SpaceManager:
@@ -796,11 +1122,28 @@ class SpaceManager:
 
                         progress.update(task, completed=100)
                         console.print(f"[green]✓[/green] Moved {app.name}")
+                        action_log.log(
+                            "move_app_to_volume",
+                            result="success",
+                            app=app.name,
+                            source=str(app.path),
+                            dest=str(destination),
+                            size_gb=round(app.size_gb, 3),
+                        )
                     else:
                         # Move failed, add to failed apps
                         failed_apps.append(app)
                         console.print(
                             f"[red]✗[/red] Failed to move {app.name} with all methods"
+                        )
+                        action_log.log(
+                            "move_app_to_volume",
+                            result="failure",
+                            app=app.name,
+                            source=str(app.path),
+                            dest=str(destination),
+                            size_gb=round(app.size_gb, 3),
+                            reason="move_robust_returned_false",
                         )
 
                         # Show manual move instructions (this will pause for user input)
@@ -816,6 +1159,15 @@ class SpaceManager:
                 except (PermissionError, OSError, Exception) as e:
                     console.print(f"[red]✗[/red] Failed to move {app.name}: {e}")
                     failed_apps.append(app)
+                    action_log.log(
+                        "move_app_to_volume",
+                        result="failure",
+                        app=app.name,
+                        source=str(app.path),
+                        dest=str(backup_folder / app.path.name),
+                        size_gb=round(app.size_gb, 3),
+                        error=str(e),
+                    )
 
                     # Show manual move instructions (this will pause for user input)
                     self._show_manual_move_instructions(app, backup_folder)
@@ -1491,12 +1843,25 @@ class SpaceManager:
                     console.print(
                         f"[green]✓[/green] Fixed permissions for {app_path.stem}"
                     )
+                    action_log.log(
+                        "fix_permissions",
+                        result="success",
+                        app=app_path.stem,
+                        path=str(app_path),
+                    )
 
                 except Exception as e:
                     console.print(
                         f"[yellow]⚠[/yellow] Could not fix permissions for {app_path.stem}: {e}"
                     )
                     progress.update(task, completed=100)
+                    action_log.log(
+                        "fix_permissions",
+                        result="failure",
+                        app=app_path.stem,
+                        path=str(app_path),
+                        error=str(e),
+                    )
 
         return True
 
@@ -1775,6 +2140,13 @@ class SpaceManager:
 
                     progress.update(task, completed=100)
                     console.print(f"[green]✓[/green] Restored {app_path.stem}")
+                    action_log.log(
+                        "restore_from_backup_folder",
+                        result="success",
+                        app=app_path.stem,
+                        source=str(app_path),
+                        dest=str(destination),
+                    )
 
                     # Only offer to remove backup copy if the app is actually in /Applications
                     if destination.exists():
@@ -1880,9 +2252,6 @@ class SpaceManager:
 
 def main():
     """Main function."""
-    # Check for root privileges first
-    check_root_privileges()
-
     parser = argparse.ArgumentParser(
         description="Free up space on macOS by moving large applications to removable drives",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1893,6 +2262,8 @@ Examples:
   sudo python free-up-space-macos.py --restore          # Interactive restore - select volume and backup folder
   sudo python free-up-space-macos.py --fix-permissions  # Fix permissions for recently copied apps (smart restore)
   sudo python free-up-space-macos.py --fix-permissions-any gimp  # Find and fix permissions for GIMP.app
+  sudo python free-up-space-macos.py --restore-app "Google Chrome" GIMP  # Restore apps from latest Time Machine backup containing each
+  sudo python free-up-space-macos.py --restore-app-file apps-to-restore.txt -y  # Batch restore from file (one app name per line, # for comments)
 
 The script will calculate how much space to free up based on your target free space goal.
 Perfect for OS upgrades that require specific amounts of free space.
@@ -1900,6 +2271,12 @@ Perfect for OS upgrades that require specific amounts of free space.
 Smart Restore Mode:
   If you manually copy apps to /Applications and then delete the backup folder,
   use --fix-permissions to automatically detect and fix permissions for recently copied apps.
+
+Time Machine Restore:
+  --restore-app finds the newest TM backup containing each app and uses
+  `tmutil restore` into a staging directory before replacing an app. Requires
+  the Time Machine drive to be mounted and the terminal to have Full Disk
+  Access (System Settings → Privacy & Security → Full Disk Access).
         """,
     )
 
@@ -1949,7 +2326,41 @@ Smart Restore Mode:
         help="Check Time Machine availability and status",
     )
 
+    parser.add_argument(
+        "--restore-app",
+        type=str,
+        nargs="+",
+        metavar="NAME",
+        help="Restore one or more apps from the latest Time Machine backup containing each "
+        "(e.g. --restore-app 'Google Chrome' GIMP). The .app suffix is added automatically.",
+    )
+
+    parser.add_argument(
+        "--restore-app-file",
+        type=str,
+        metavar="FILE",
+        help="Path to a text file with one app name per line to restore from Time Machine. "
+        "Blank lines and lines starting with '#' are ignored. Can be combined with --restore-app.",
+    )
+
+    parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Skip confirmation prompts (used with --restore-app / --restore-app-file)",
+    )
+
     args = parser.parse_args()
+    # Help and argument errors do not require elevated privileges.
+    check_root_privileges()
+
+    action_log.log(
+        "session_start",
+        result="started",
+        argv=sys.argv[1:],
+        pid=os.getpid(),
+        cwd=str(Path.cwd()),
+    )
 
     # Display welcome banner
     console.print(
@@ -1968,17 +2379,33 @@ Smart Restore Mode:
             # Specific backup folder provided
             backup_path = Path(args.restore)
             console.print(f"[bold]Restore mode: {backup_path}[/bold]")
+            action_log.log(
+                "restore_from_backup_folder",
+                result="started",
+                backup_folder=str(backup_path),
+            )
 
             if manager.restore_apps_from_backup(backup_path):
                 console.print(
                     "\n[bold green]✓ Restore completed successfully![/bold green]"
                 )
+                action_log.log(
+                    "restore_from_backup_folder",
+                    result="completed",
+                    backup_folder=str(backup_path),
+                )
             else:
                 console.print("\n[bold red]✗ Restore failed![/bold red]")
+                action_log.log(
+                    "restore_from_backup_folder",
+                    result="failure",
+                    backup_folder=str(backup_path),
+                )
                 sys.exit(1)
         else:
             # No backup folder provided - interactive restore
             console.print("[bold]Interactive restore mode[/bold]")
+            action_log.log("restore_interactive", result="started")
             console.print("Select a volume to restore from:")
 
             volume_selection = manager.select_volume()
@@ -2089,6 +2516,11 @@ Smart Restore Mode:
         console.print(
             f"[bold]Searching for applications matching '{args.fix_permissions_any}'...[/bold]"
         )
+        action_log.log(
+            "fix_permissions_any",
+            result="started",
+            query=args.fix_permissions_any,
+        )
 
         matches = manager.find_apps_by_name(args.fix_permissions_any)
 
@@ -2194,6 +2626,11 @@ Smart Restore Mode:
         )
         console.print(
             "[dim]Note: If apps appear 'in use', this is normal after copying - macOS may be indexing or scanning them[/dim]"
+        )
+        action_log.log(
+            "fix_permissions_mode",
+            result="started",
+            fix_permissions_choose=args.fix_permissions_choose,
         )
 
         valid_apps_to_fix = []
@@ -2373,21 +2810,103 @@ Smart Restore Mode:
                 )
             else:
                 console.print("[yellow]⚠ Could not determine last backup time[/yellow]")
+            action_log.log(
+                "check_tm_status",
+                result="success",
+                tm_volume=str(tm_volume) if tm_volume else None,
+                last_backup=last_backup.isoformat() if last_backup else None,
+            )
         else:
             console.print("[red]✗ Time Machine is not available[/red]")
             console.print(
                 "[dim]Time Machine may not be configured or accessible.[/dim]"
             )
+            action_log.log("check_tm_status", result="failure")
 
         return
 
     # Handle Time Machine restoration
     if args.restore_from_tm:
         console.print("\n[bold]Time Machine Restoration Guide[/bold]\n")
+        action_log.log("restore_from_tm_guide", result="completed")
         manager.tm_strategy.guide_restoration()
         return
 
+    # Programmatic Time Machine restore (--restore-app / --restore-app-file)
+    if args.restore_app or args.restore_app_file:
+        app_names: List[str] = []
+
+        if args.restore_app_file:
+            file_path = Path(args.restore_app_file)
+            if not file_path.exists():
+                console.print(f"[red]✗ File not found: {file_path}[/red]")
+                action_log.log(
+                    "restore_app_batch",
+                    result="failure",
+                    reason="file_not_found",
+                    file=str(file_path),
+                )
+                sys.exit(1)
+            try:
+                for line in file_path.read_text().splitlines():
+                    stripped = line.strip()
+                    if stripped and not stripped.startswith("#"):
+                        app_names.append(stripped)
+            except Exception as e:
+                console.print(f"[red]✗ Could not read {file_path}: {e}[/red]")
+                action_log.log(
+                    "restore_app_batch",
+                    result="failure",
+                    reason="read_error",
+                    file=str(file_path),
+                    error=str(e),
+                )
+                sys.exit(1)
+
+        if args.restore_app:
+            app_names.extend(args.restore_app)
+
+        if not app_names:
+            console.print("[yellow]No app names provided to restore[/yellow]")
+            action_log.log(
+                "restore_app_batch", result="failure", reason="no_app_names"
+            )
+            sys.exit(1)
+
+        if not manager.tm_strategy.check_availability():
+            console.print("[red]✗ Time Machine is not available[/red]")
+            console.print(
+                "[dim]Make sure your Time Machine drive is mounted and "
+                "configured (`tmutil destinationinfo`).[/dim]"
+            )
+            action_log.log(
+                "restore_app_batch", result="failure", reason="tm_unavailable"
+            )
+            sys.exit(1)
+
+        console.print(
+            f"\n[bold]Restoring {len(app_names)} application(s) from Time Machine[/bold]"
+        )
+        action_log.log(
+            "restore_app_batch",
+            result="started",
+            apps=app_names,
+            source_file=str(args.restore_app_file) if args.restore_app_file else None,
+        )
+        success_count, failed = manager.tm_strategy.restore_apps_from_tm(
+            app_names, assume_yes=args.yes
+        )
+        action_log.log(
+            "restore_app_batch",
+            result="completed" if not failed else "partial_failure",
+            requested=len(app_names),
+            succeeded=success_count,
+            failed=failed,
+        )
+        sys.exit(0 if not failed else 1)
+
     # Interactive mode
+    action_log.log("interactive_mode", result="started")
     try:
         # Check Time Machine availability (unless --use-external-drive is specified)
         use_time_machine = False
